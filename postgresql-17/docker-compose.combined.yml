@@ -1,0 +1,132 @@
+version: "3.3"
+
+networks:
+  postgresql-17_db-net:
+    external: true
+
+services:
+  postgres:
+    image: pg17-combined:latest
+    container_name: postgres-primary
+    environment:
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_DB=${DB_NAME:-app}
+      - POSTGRES_INITDB_ARGS=--data-checksums
+    volumes:
+      - /data/postgresql/data:/var/lib/postgresql/data
+      - ./pg_hba.conf:/var/lib/postgresql/pg_hba_custom.conf:ro
+      - /data/postgresql/logs:/var/log/postgresql
+      - /data/postgresql/ssl/server.crt:/var/lib/postgresql/server.crt:ro
+      - /data/postgresql/ssl/server.key:/var/lib/postgresql/server.key:ro
+      - /data/postgresql/init:/docker-entrypoint-initdb.d:ro
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_preload_libraries=timescaledb,pg_cron,pg_stat_statements,pgaudit,pg_net,auto_explain"
+      - "-c"
+      - "hba_file=/var/lib/postgresql/pg_hba_custom.conf"
+      - "-c"
+      - "ssl=${PG_SSL:-off}"
+      - "-c"
+      - "ssl_cert_file=/var/lib/postgresql/server.crt"
+      - "-c"
+      - "ssl_key_file=/var/lib/postgresql/server.key"
+      - "-c"
+      - "shared_buffers=1GB"
+      - "-c"
+      - "max_connections=300"
+      - "-c"
+      - "wal_level=replica"
+      - "-c"
+      - "max_wal_senders=10"
+      - "-c"
+      - "logging_collector=on"
+      - "-c"
+      - "log_directory=log"
+      - "-c"
+      - "log_filename=postgresql-%Y-%m-%d_%H%M%S.log"
+      - "-c"
+      - "log_rotation_age=1d"
+      - "-c"
+      - "log_rotation_size=100MB"
+      - "-c"
+      - "log_min_duration_statement=1000"
+      - "-c"
+      - "track_io_timing=on"
+      - "-c"
+      - "jit=on"
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: always
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "5"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: "4G"
+        reservations:
+          cpus: "1"
+          memory: "2G"
+    networks:
+      - postgresql-17_db-net
+
+  backup:
+    image: docker.m.daocloud.io/prodrigestivill/postgres-backup-local:latest
+    container_name: postgres-backup
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_DB=${DB_NAME:-app}
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - SCHEDULE=0 3 * * *
+      - BACKUP_KEEP_DAYS=7
+      - BACKUP_KEEP_WEEKS=4
+      - BACKUP_KEEP_MONTHS=6
+      - BACKUP_METHOD=pg_dump
+      - BACKUP_ON_START=TRUE
+    volumes:
+      - /data/postgresql/backups:/backups
+    depends_on:
+      - postgres
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    networks:
+      - postgresql-17_db-net
+
+  postgres-exporter:
+    image: docker.m.daocloud.io/bitnami/postgres-exporter:latest
+    container_name: postgres-exporter
+    environment:
+      - DATA_SOURCE_NAME=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME:-app}?sslmode=require
+    depends_on:
+      - postgres
+    ports:
+      - "9187:9187"
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    networks:
+      - postgresql-17_db-net

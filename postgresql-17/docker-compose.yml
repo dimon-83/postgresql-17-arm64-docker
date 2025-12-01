@@ -1,0 +1,193 @@
+version: "3.3"
+
+# 生产网络，隔离数据库相关服务，避免与其他应用互相影响
+networks:
+  postgresql-17_db-net:
+    external: true
+
+services:
+  postgres:
+    image: docker.m.daocloud.io/postgres:17.7-alpine3.22  # 官方稳定镜像，alpine 适合精简生产环境
+    container_name: postgres-primary
+    # 强密码与用户来自 .env，避免明文写入 compose 文件
+    environment:
+      - POSTGRES_USER=${DB_USER}             # 必填：数据库超级用户（生产避免使用超级权限给应用）
+      - POSTGRES_PASSWORD=${DB_PASSWORD}     # 必填：强密码，至少 16 位、包含大小写/数字/符号
+      - POSTGRES_DB=${DB_NAME:-app}          # 可选：默认数据库名
+      - POSTGRES_INITDB_ARGS=--data-checksums # 初始启用数据校验，提高页损坏检测（仅初始化生效）
+    # 关键持久化：绑定数据与日志目录到宿主机固定路径
+    volumes:
+      - /data/postgresql/data:/var/lib/postgresql/data           # 数据目录，必须持久化
+      - ./pg_hba.conf:/var/lib/postgresql/pg_hba_custom.conf:ro  # 访问控制列表
+      - /data/postgresql/logs:/var/log/postgresql                # 文件日志目录，启用 logging_collector 使用
+      - /data/postgresql/ssl/server.crt:/var/lib/postgresql/server.crt:ro  # SSL 证书（只读）
+      - /data/postgresql/ssl/server.key:/var/lib/postgresql/server.key:ro  # SSL 密钥（600 权限，只读）
+      - /data/postgresql/init:/docker-entrypoint-initdb.d:ro     # 可选：初始化脚本（创建用户/扩展等）
+    # 通过 -c 传递生产调优与安全参数
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_preload_libraries=${PG_PRELOAD:-}"
+      - "-c"
+      - "hba_file=/var/lib/postgresql/pg_hba_custom.conf"
+      - "-c"
+      - "ssl=${PG_SSL:-off}"
+      - "-c"
+      - "ssl_cert_file=/var/lib/postgresql/server.crt"
+      - "-c"
+      - "ssl_key_file=/var/lib/postgresql/server.key"
+      - "-c"
+      - "shared_buffers=1GB"
+      - "-c"
+      - "max_connections=300"
+      - "-c"
+      - "wal_level=replica"
+      - "-c"
+      - "max_wal_senders=10"
+      - "-c"
+      - "logging_collector=on"
+      - "-c"
+      #- "log_directory=/var/log/postgresql"
+      - "log_directory=log"
+      - "-c"
+      - "log_filename=postgresql-%Y-%m-%d_%H%M%S.log"
+      - "-c"
+      - "log_rotation_age=1d"
+      - "-c"
+      - "log_rotation_size=100MB"
+      - "-c"
+      - "log_min_duration_statement=1000"
+      - "-c"
+      - "track_io_timing=on"
+      - "-c"
+      - "jit=on"
+    ports:
+      - "5432:5432"  # 暴露数据库端口（建议在生产通过防火墙限制来源）
+    healthcheck:
+      # 使用 pg_isready 检查就绪；依赖环境变量中的用户/DB
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: always  # 生产环境重启策略：守护进程自动拉起
+    ulimits:
+      nofile:
+        soft: 65536   # 文件句柄上限，较高并发下建议 65536–1048576
+        hard: 65536
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"  # Docker 层日志轮转，防止宿主机日志膨胀
+        max-file: "5"
+    security_opt:
+      - no-new-privileges:true  # 禁止提权，降低风险
+    networks:
+      - postgresql-17_db-net
+    # 资源限制：Compose/Swarm 支持程度取决于运行环境
+    deploy:
+      resources:
+        limits:
+          cpus: "2"     # 上限 2 vCPU（范围按主机资源 1–8）
+          memory: "4G"  # 上限 4GB（范围按负载 2–32GB）
+        reservations:
+          cpus: "1"     # 预留 1 vCPU
+          memory: "2G"  # 预留 2GB
+
+  # 连接池：降低数据库并发连接与上下文切换开销
+  # pgbouncer:
+  #   image: docker.m.daocloud.io/bitnami/pgbouncer:latest
+  #   container_name: pgbouncer
+  #   environment:
+  #     - POSTGRESQL_HOST=postgres
+  #     - POSTGRESQL_PORT=5432
+  #     - POSTGRESQL_USERNAME=${DB_USER}
+  #     - POSTGRESQL_PASSWORD=${DB_PASSWORD}
+  #     - PGBOUNCER_DATABASE=${DB_NAME:-app}
+  #     - PGBOUNCER_AUTH_TYPE=scram-sha-256   # 安全认证，建议与服务器 SCRAM 对齐
+  #     - PGBOUNCER_POOL_MODE=transaction     # 事务级池化：通用且安全，其他：session/statement
+  #     - PGBOUNCER_MAX_CLIENT_CONN=1000      # 外部接入上限（范围：500–5000）
+  #     - PGBOUNCER_DEFAULT_POOL_SIZE=100     # 每 DB/用户池大小（范围：50–500）
+  #   depends_on:
+  #     - postgres
+  #   ports:
+  #     - "6432:6432"  # 应用连接该端口而非直连 5432
+  #   restart: always
+  #   logging:
+  #     driver: json-file
+  #     options:
+  #       max-size: "50m"
+  #       max-file: "5"
+  #   networks:
+  #     - db-net
+
+  # 自动备份：按计划执行 pg_dump，本地保留多周期备份
+  backup:
+    image: docker.m.daocloud.io/prodrigestivill/postgres-backup-local:latest
+    container_name: postgres-backup
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_DB=${DB_NAME:-app}
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - SCHEDULE=0 3 * * *            # 每日 03:00 备份（Cron 表达式）
+      - BACKUP_KEEP_DAYS=7            # 保留最近 7 天
+      - BACKUP_KEEP_WEEKS=4           # 保留最近 4 周（周末）
+      - BACKUP_KEEP_MONTHS=6          # 保留最近 6 个月（月末）
+      - BACKUP_METHOD=pg_dump         # 逻辑备份；如需 PITR 建议使用 WAL-G + 归档
+      - BACKUP_ON_START=TRUE          # 首次启动即备份一次
+    volumes:
+      - /data/postgresql/backups:/backups   # 备份输出目录（持久化）
+    depends_on:
+      - postgres
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    networks:
+      - postgresql-17_db-net
+
+  # 监控：Prometheus Postgres Exporter，暴露 9187 指标
+  postgres-exporter:
+    image: docker.m.daocloud.io/bitnami/postgres-exporter:latest
+    container_name: postgres-exporter
+    environment:
+      - DATA_SOURCE_NAME=postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME:-app}?sslmode=require
+    depends_on:
+      - postgres
+    ports:
+      - "9187:9187"  # Prometheus 抓取该端口
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    networks:
+      - postgresql-17_db-net
+
+  # 可选：副本节点（流复制）。生产建议使用专业镜像或编排方案；以下为占位示例。
+  # postgres-replica:
+  #   image: postgres:17-alpine
+  #   container_name: postgres-replica
+  #   environment:
+  #     - POSTGRES_USER=${DB_USER}
+  #     - POSTGRES_PASSWORD=${DB_PASSWORD}
+  #     - POSTGRES_DB=${DB_NAME:-app}
+  #   volumes:
+  #     - /data/postgresql/replica-data:/var/lib/postgresql/data
+  #   command: >
+  #     bash -lc "\
+  #       if [ ! -s /var/lib/postgresql/data/PG_VERSION ]; then \
+  #         PGPASSWORD=${DB_PASSWORD} pg_basebackup -h postgres -U ${DB_USER} -D /var/lib/postgresql/data -X stream -P -R; \
+  #       fi; \
+  #       exec postgres -c hot_standby=on -c wal_level=replica -c max_wal_senders=10 \
+  #     "
+  #   depends_on:
+  #     - postgres
+  #   ports:
+  #     - "5433:5432"
+  #   restart: always
+  #   networks:
+  #     - db-net·
